@@ -77,6 +77,26 @@ class TestFailureStreak(unittest.TestCase):
         self.assertFalse(any('"ERROR"' in str(c) for c in ws.send.call_args_list))
 
 
+class TestNoAudioYet(unittest.TestCase):
+    def test_waits_instead_of_spinning_before_first_audio(self):
+        class Idle(ServeClientBase):
+            def transcribe_audio(self, input_sample):
+                raise AssertionError("no audio, nothing to transcribe")
+
+            def handle_transcription_output(self, result, duration):
+                pass
+
+        client = Idle("uid-idle", mock.MagicMock())
+        self.assertIsNone(client.frames_np)
+
+        def fake_sleep(seconds):
+            client.exit = True   # the loop must reach a sleep, or this never ends
+
+        with mock.patch("whisper_live.backend.base.time.sleep", side_effect=fake_sleep) as sleep:
+            client.speech_to_text()
+        sleep.assert_called_once_with(0.1)
+
+
 class TestInitFailure(unittest.TestCase):
     def test_client_init_error_is_not_registered(self):
         server = TranscriptionServer()

@@ -95,6 +95,10 @@ class ServeClientBase(object):
                 break
 
             if self.frames_np is None:
+                # No audio yet: wait instead of spinning. A busy loop here kept
+                # one CPU core per connected-but-silent client busy and starved
+                # the other threads (e.g. new connections' handshakes).
+                time.sleep(0.1)
                 continue
 
             if self.clip_audio:
