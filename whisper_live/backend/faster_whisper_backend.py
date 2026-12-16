@@ -9,7 +9,7 @@ import ctranslate2
 from huggingface_hub import snapshot_download
 
 from whisper_live.transcriber.transcriber_faster_whisper import WhisperModel
-from whisper_live.backend.base import ServeClientBase
+from whisper_live.backend.base import ServeClientBase, ClientInitError
 
 
 class ServeClientFasterWhisper(ServeClientBase):
@@ -105,13 +105,18 @@ class ServeClientFasterWhisper(ServeClientBase):
                 self.create_model(device)
         except Exception as e:
             logging.error(f"Failed to load model: {e}")
-            self.websocket.send(json.dumps({
-                "uid": self.client_uid,
-                "status": "ERROR",
-                "message": f"Failed to load model: {str(self.model_size_or_path)}"
-            }))
-            self.websocket.close()
-            return
+            try:
+                self.websocket.send(json.dumps({
+                    "uid": self.client_uid,
+                    "status": "ERROR",
+                    "message": f"Failed to load model: {str(self.model_size_or_path)}"
+                }))
+                self.websocket.close()
+            except Exception as send_error:
+                logging.debug(f"Could not report the load failure to the client: {send_error}")
+            # Abort the setup: the server must not register a client without a
+            # model (its socket is closed; it would otherwise linger half-built).
+            raise ClientInitError(f"Failed to load model: {e}") from e
 
         self.use_vad = use_vad
 

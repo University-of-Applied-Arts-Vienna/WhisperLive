@@ -306,8 +306,10 @@ class TranscriptionServer:
                     worker.start()
                     ServeClientFasterWhisper.BATCH_WORKER = worker
         except Exception as e:
+            # E.g. ClientInitError (model failed to load; the client was already
+            # sent an ERROR status). Report failure so the connection ends here.
             logging.error(e)
-            return
+            return False
 
         if client is None:
             raise ValueError(f"Backend type {self.backend.value} not recognised or not handled.")
@@ -317,6 +319,7 @@ class TranscriptionServer:
             client.translation_thread = translation_thread
 
         self.client_manager.add_client(websocket, client)
+        return True
 
     def get_audio_from_websocket(self, websocket):
         """
@@ -350,8 +353,13 @@ class TranscriptionServer:
 
             if self.backend.is_tensorrt():
                 self.vad_detector = VoiceActivityDetector(frame_rate=self.RATE)
-            self.initialize_client(websocket, options, faster_whisper_custom_model_path,
-                                   whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session)
+            if not self.initialize_client(websocket, options, faster_whisper_custom_model_path,
+                                          whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session):
+                try:
+                    websocket.close()
+                except Exception:
+                    pass
+                return False
             return True
         except json.JSONDecodeError:
             logging.error("Failed to decode JSON from client")
@@ -481,8 +489,12 @@ class TranscriptionServer:
 
         self.client_manager = ClientManager(max_clients, max_connection_time)
         if faster_whisper_custom_model_path is not None and not os.path.exists(faster_whisper_custom_model_path):
-            if "/" not in faster_whisper_custom_model_path:
-                raise ValueError(f"Custom faster_whisper model '{faster_whisper_custom_model_path}' is not a valid path or HuggingFace model.")
+            # A standard size name ("large-v3") is accepted too: faster-whisper
+            # resolves it to its CTranslate2 repo, as in per-connection mode.
+            from faster_whisper.utils import available_models
+            if ("/" not in faster_whisper_custom_model_path
+                    and faster_whisper_custom_model_path not in available_models()):
+                raise ValueError(f"Custom faster_whisper model '{faster_whisper_custom_model_path}' is not a valid path, HuggingFace model or model size.")
         if whisper_tensorrt_path is not None and not os.path.exists(whisper_tensorrt_path):
             raise ValueError(f"TensorRT model '{whisper_tensorrt_path}' is not a valid path.")
 
