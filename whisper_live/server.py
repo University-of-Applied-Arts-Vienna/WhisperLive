@@ -25,6 +25,27 @@ from whisper_live.backend.base import ServeClientBase
 
 logging.basicConfig(level=logging.INFO)
 
+# Session key of a connection, set by the A-Live nginx from its /ws auth check
+# (the event ID; a client-sent header of that name is overwritten there). A new
+# connection with the same key replaces the old one at once, see
+# ClientManager.take_over_session().
+SESSION_KEY_HEADER = "X-Alive-Event"
+
+
+def session_key_of(websocket):
+    """The connection's session key, or None if it has none."""
+    headers = getattr(getattr(websocket, "request", None), "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get(SESSION_KEY_HEADER)
+    except Exception:
+        return None
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 class ClientManager:
     def __init__(self, max_clients=4, max_connection_time=600):
         """
@@ -37,21 +58,45 @@ class ClientManager:
         """
         self.clients = {}
         self.start_times = {}
+        self.session_keys = {}
         self.max_clients = max_clients
         self.max_connection_time = max_connection_time
         self.lock = threading.Lock()
 
-    def add_client(self, websocket, client):
+    def add_client(self, websocket, client, session_key=None):
         """
         Adds a client and their connection start time to the tracking dictionaries.
 
         Args:
             websocket: The websocket associated with the client to add.
             client: The client object to be added and tracked.
+            session_key: Optional session key (see SESSION_KEY_HEADER).
         """
         with self.lock:
             self.clients[websocket] = client
             self.start_times[websocket] = time.time()
+            if session_key:
+                self.session_keys[websocket] = session_key
+
+    def take_over_session(self, session_key):
+        """
+        Drops the existing connections that carry this session key and returns
+        them as (websocket, client) pairs; the caller notifies and closes them.
+
+        Their slots are free at once, so a reconnect neither waits until the
+        server notices that the old connection is dead (websocket ping timeout,
+        up to ~40 s) nor gets WAIT because of it.
+        """
+        if not session_key:
+            return []
+        with self.lock:
+            stale = [ws for ws, key in self.session_keys.items() if key == session_key]
+            dropped = []
+            for ws in stale:
+                self.session_keys.pop(ws, None)
+                self.start_times.pop(ws, None)
+                dropped.append((ws, self.clients.pop(ws, None)))
+        return dropped
 
     def get_client(self, websocket):
         """
@@ -79,6 +124,7 @@ class ClientManager:
         with self.lock:
             client = self.clients.pop(websocket, None)
             self.start_times.pop(websocket, None)
+            self.session_keys.pop(websocket, None)
         if client:
             client.cleanup()
 
@@ -132,8 +178,13 @@ class ClientManager:
             True if the client's connection time has exceeded the maximum limit, False otherwise.
         """
         with self.lock:
-            elapsed_time = time.time() - self.start_times[websocket]
+            start_time = self.start_times.get(websocket)
             client = self.clients.get(websocket)
+        if start_time is None:
+            # Replaced by a newer connection of the same session (or already
+            # removed): end this connection's receive loop.
+            return True
+        elapsed_time = time.time() - start_time
         if elapsed_time >= self.max_connection_time and client:
             client.disconnect()
             logging.warning(f"Client with uid '{client.client_uid}' disconnected due to overtime.")
@@ -306,8 +357,10 @@ class TranscriptionServer:
                     worker.start()
                     ServeClientFasterWhisper.BATCH_WORKER = worker
         except Exception as e:
+            # E.g. ClientInitError (model failed to load; the client was already
+            # sent an ERROR status). Report failure so the connection ends here.
             logging.error(e)
-            return
+            return False
 
         if client is None:
             raise ValueError(f"Backend type {self.backend.value} not recognised or not handled.")
@@ -316,7 +369,8 @@ class TranscriptionServer:
             client.translation_client = translation_client
             client.translation_thread = translation_thread
 
-        self.client_manager.add_client(websocket, client)
+        self.client_manager.add_client(websocket, client, session_key=session_key_of(websocket))
+        return True
 
     def get_audio_from_websocket(self, websocket):
         """
@@ -344,14 +398,24 @@ class TranscriptionServer:
             options = json.loads(options)
 
             self.use_vad = options.get('use_vad')
+            # A reconnect of the same session replaces its old connection before
+            # the capacity check, so the old one's slot is available to it.
+            for old_websocket, old_client in self.client_manager.take_over_session(session_key_of(websocket)):
+                threading.Thread(target=self.retire_replaced_connection,
+                                 args=(old_websocket, old_client), daemon=True).start()
             if self.client_manager.is_server_full(websocket, options):
                 websocket.close()
                 return False  # Indicates that the connection should not continue
 
             if self.backend.is_tensorrt():
                 self.vad_detector = VoiceActivityDetector(frame_rate=self.RATE)
-            self.initialize_client(websocket, options, faster_whisper_custom_model_path,
-                                   whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session)
+            if not self.initialize_client(websocket, options, faster_whisper_custom_model_path,
+                                          whisper_tensorrt_path, trt_multilingual, trt_py_session=trt_py_session):
+                try:
+                    websocket.close()
+                except Exception:
+                    pass
+                return False
             return True
         except json.JSONDecodeError:
             logging.error("Failed to decode JSON from client")
@@ -363,9 +427,44 @@ class TranscriptionServer:
             logging.error(f"Error during new connection initialization: {str(e)}")
             return False
 
+    def retire_replaced_connection(self, websocket, client):
+        """
+        Ends a connection that a newer connection of the same session replaced:
+        stops its client, tells it why ({"status": "REPLACED"}) and closes it.
+        Runs in its own thread: the old peer may be dead, and sending to or
+        closing it can block (close waits for the close handshake) -- the new
+        connection must not wait for that.
+        """
+        uid = getattr(client, "client_uid", None)
+        logging.info(f"Client {uid} replaced by a newer connection of the same session.")
+        if client is not None:
+            client.exit = True   # stop sending segments to the old socket
+        try:
+            websocket.send(json.dumps({
+                "uid": uid,
+                "status": "REPLACED",
+                "message": "This session continues on a newer connection.",
+            }))
+        except Exception as e:
+            logging.debug(f"Could not send REPLACED to client {uid}: {e}")
+        try:
+            websocket.close()
+        except Exception as e:
+            logging.debug(f"Could not close replaced connection of client {uid}: {e}")
+        if client is not None:
+            try:
+                translation_client = getattr(client, "translation_client", None)
+                if translation_client:
+                    translation_client.cleanup()
+                client.cleanup()
+            except Exception as e:
+                logging.error(f"Cleanup of replaced client {uid} failed: {e}")
+
     def process_audio_frames(self, websocket):
         frame_np = self.get_audio_from_websocket(websocket)
         client = self.client_manager.get_client(websocket)
+        if not client:
+            return False   # replaced by a newer connection of the same session
         if frame_np is False:
             if self.backend.is_tensorrt():
                 client.set_eos(True)
@@ -481,8 +580,12 @@ class TranscriptionServer:
 
         self.client_manager = ClientManager(max_clients, max_connection_time)
         if faster_whisper_custom_model_path is not None and not os.path.exists(faster_whisper_custom_model_path):
-            if "/" not in faster_whisper_custom_model_path:
-                raise ValueError(f"Custom faster_whisper model '{faster_whisper_custom_model_path}' is not a valid path or HuggingFace model.")
+            # A standard size name ("large-v3") is accepted too: faster-whisper
+            # resolves it to its CTranslate2 repo, as in per-connection mode.
+            from faster_whisper.utils import available_models
+            if ("/" not in faster_whisper_custom_model_path
+                    and faster_whisper_custom_model_path not in available_models()):
+                raise ValueError(f"Custom faster_whisper model '{faster_whisper_custom_model_path}' is not a valid path, HuggingFace model or model size.")
         if whisper_tensorrt_path is not None and not os.path.exists(whisper_tensorrt_path):
             raise ValueError(f"TensorRT model '{whisper_tensorrt_path}' is not a valid path.")
 

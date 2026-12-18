@@ -6,10 +6,21 @@ import queue
 import numpy as np
 
 
+class ClientInitError(RuntimeError):
+    """A client could not be set up (e.g. its model failed to load). The client
+    has already been sent an ERROR status and its socket closed; the server must
+    not register it."""
+
+
 class ServeClientBase(object):
     RATE = 16000
     SERVER_READY = "SERVER_READY"
     DISCONNECT = "DISCONNECT"
+    # Give up on a client whose transcription keeps failing (CUDA out of memory,
+    # lost device, ...): after this long without one successful pass, send an
+    # ERROR status and close the connection instead of retrying every block.
+    MAX_FAILURE_STREAK_SECONDS = 20.0
+    FAILURE_RETRY_DELAY_SECONDS = 0.5
 
     client_uid: str
     """A unique identifier for the client."""
@@ -77,12 +88,17 @@ class ServeClientBase(object):
             Exception: If there is an issue with audio processing or WebSocket communication.
 
         """
+        failure_since = None    # monotonic time of the first failure in the current streak
         while True:
             if self.exit:
                 logging.info("Exiting speech to text thread")
                 break
 
             if self.frames_np is None:
+                # No audio yet: wait instead of spinning. A busy loop here kept
+                # one CPU core per connected-but-silent client busy and starved
+                # the other threads (e.g. new connections' handshakes).
+                time.sleep(0.1)
                 continue
 
             if self.clip_audio:
@@ -104,14 +120,44 @@ class ServeClientBase(object):
                     break
 
                 if result is None or self.language is None:
+                    failure_since = None
                     self.timestamp_offset += duration
                     time.sleep(0.25)    # wait for voice activity, result is None when no voice activity
                     continue
                 self.handle_transcription_output(result, duration)
+                failure_since = None
 
             except Exception as e:
                 logging.error(f"[ERROR]: Failed to transcribe audio chunk: {e}")
-                time.sleep(0.01)
+                if self.exit:
+                    break
+                now = time.monotonic()
+                if failure_since is None:
+                    failure_since = now
+                elif now - failure_since >= self.MAX_FAILURE_STREAK_SECONDS:
+                    self.fail_client(f"Transcription keeps failing: {e}")
+                    break
+                time.sleep(self.FAILURE_RETRY_DELAY_SECONDS)
+
+    def fail_client(self, message):
+        """Tell the client a hard error happened, close its socket and stop the
+        transcription thread. The client sees {"status": "ERROR"} and must not
+        reconnect into the failing backend; the server's receive loop ends with
+        the closed socket and runs the normal cleanup."""
+        logging.error(f"Giving up on client {self.client_uid}: {message}")
+        self.exit = True
+        try:
+            self.websocket.send(json.dumps({
+                "uid": self.client_uid,
+                "status": "ERROR",
+                "message": message,
+            }))
+        except Exception as e:
+            logging.debug(f"Could not send ERROR to client {self.client_uid}: {e}")
+        try:
+            self.websocket.close()
+        except Exception as e:
+            logging.debug(f"Could not close socket of client {self.client_uid}: {e}")
 
     def transcribe_audio(self):
         raise NotImplementedError
